@@ -3,12 +3,16 @@
 Write-Host "Script started"
 
 # Config File import
-$configFile = "\\utility\Support\Repo\Wests-User-Application\config.json"
+$configFile = Join-Path $PSScriptRoot "config.json"
 $config = Get-Content -Path $configFile | ConvertFrom-Json
 
 # Define the offboard folder
-$offboardFolder = $config.OffboardedFolder
-$logFile = "$offboardFolder\copy_permissions.log"
+$offboardFolder = Join-Path $PSScriptRoot "Offboarded Users"
+$logFolder = Join-Path $PSScriptRoot "Logs"
+if (!(Test-Path $logFolder)) {
+    New-Item -Path $logFolder -ItemType Directory | Out-Null
+}
+$logFile = Join-Path $logFolder "copy_permissions.log"
 
 # Logging function
 function Add-LogEntry {

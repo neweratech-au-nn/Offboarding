@@ -29,7 +29,7 @@ Runs in two sequential phases against all **disabled** users found in the config
 
 For each disabled user:
 
-1. Creates a per-user folder under `OffboardedFolder` to store artefacts and logs
+1. Creates a per-user folder under `Offboarded Users` (a subfolder created next to the scripts) to store artefacts and logs
 2. Exports all AD group memberships to `groups.txt`
 3. Removes the user from all AD groups
 4. Clears the user's `Manager` attribute
@@ -61,6 +61,11 @@ An interactive utility for when a replacement user needs to inherit the permissi
 ---
 
 ## 🔧 Prerequisites
+
+### Deployment location
+
+> [!TIP]
+> Place `Offboarding.ps1`, `UserCopyPermissions.ps1`, `config.json`, and this `README.md` together in **`C:\Scripts\Offboarding`** on the host server. The `Offboarded Users` and `Logs` folders are created automatically alongside them at runtime, so keeping everything under this single, predictable path makes it easy to locate logs, back up the configuration, and reference in the Task Scheduler action (see [SETUP.md](SETUP.md)).
 
 ### PowerShell Modules
 
@@ -100,8 +105,6 @@ Edit `config.json` before first use:
 {
     "SourceOU":        "OU=All User Accounts,OU=Company,DC=domain,DC=local",
     "DisabledOU":      "OU=Disabled Accounts,OU=Company,DC=domain,DC=local",
-    "OffboardedFolder":"\\\\Server\\Support\\Offboarded Users",
-    "LogFolder":       "\\\\Server\\Support\\Logs",
     "Email": {
         "SenderAddress": "notifications@domain.com.au",
         "Recipients":    ["it@domain.com.au"]
@@ -119,7 +122,6 @@ Edit `config.json` before first use:
 |---|---|
 | `SourceOU` | The OU scanned for disabled users to offboard |
 | `DisabledOU` | Target OU that offboarded accounts are moved to |
-| `OffboardedFolder` | Network share where per-user folders and logs are stored |
 | `Email.SenderAddress` | UPN of the mailbox used to send the summary email |
 | `Email.Recipients` | Array of addresses that receive the summary email |
 | `O365.TenantId` | Entra ID tenant GUID |
@@ -128,7 +130,9 @@ Edit `config.json` before first use:
 | `O365.CertificateThumbprint` | Thumbprint of the certificate uploaded to the app registration |
 
 > [!IMPORTANT]
-> `config.json` is loaded from a hardcoded network path at the top of each script (`\\utility\Support\Repo\Wests-User-Application\config.json`). Update this path if your environment differs.
+> `config.json` is loaded from the same folder as the script itself (via `$PSScriptRoot`), so both files must always be kept together — wherever you deploy the scripts, place `config.json` alongside them.
+>
+> The `Offboarded Users` folder (where per-user artefacts are stored) and the `Logs` folder (where the main run logs are stored) are likewise always created as subfolders next to the scripts — neither is configurable via `config.json`.
 
 ---
 
@@ -140,7 +144,15 @@ Edit `config.json` before first use:
 .\Offboarding.ps1
 ```
 
-Designed to run as a **scheduled task** on a server with the required modules installed and the certificate in the `LocalMachine\My` store. On each run it processes all currently **disabled** users in `SourceOU`.
+Designed to run as a **scheduled task** on a server with the required modules installed and the certificate in the `LocalMachine\My` store. On each run it processes all currently **disabled** users in `SourceOU`. Required modules (`ActiveDirectory`, `ExchangeOnlineManagement`, `Microsoft.Graph`) are checked and imported at the start of the script — if one is missing, the script logs a clear error and exits immediately instead of failing partway through.
+
+### Previewing changes with `-DryRun`
+
+```powershell
+.\Offboarding.ps1 -DryRun
+```
+
+Runs through the full pipeline (AD lookups, group/manager changes, mailbox conversion, license removal, summary email) **without making any actual changes**. Every action that would normally mutate AD, Exchange Online, or Microsoft 365 licensing is instead written to the log as `[DRYRUN] Would ...`, and the summary email is not sent (its subject/recipients are logged instead). Use this to validate scope — especially `SourceOU`/`DisabledOU` — before enabling the scheduled task.
 
 ### Copying permissions to a replacement user
 
@@ -158,10 +170,10 @@ Run interactively. You will be prompted for:
 
 | File | Location | Content |
 |---|---|---|
-| `offboarding.log` | `OffboardedFolder\` | Main run log — AD and M365 pipeline events |
-| `o365-operations.log` | `OffboardedFolder\<username>\` | Per-user Exchange/Graph operation detail |
-| `copy_permissions.log` | `OffboardedFolder\` | Output from `UserCopyPermissions.ps1` |
-| `groups.txt` | `OffboardedFolder\<username>\` | AD group memberships captured at offboarding time |
+| `offboarding.log` | `Logs\` | Main run log — AD and M365 pipeline events |
+| `o365-operations.log` | `Offboarded Users\<username>\` | Per-user Exchange/Graph operation detail |
+| `copy_permissions.log` | `Logs\` | Output from `UserCopyPermissions.ps1` |
+| `groups.txt` | `Offboarded Users\<username>\` | AD group memberships captured at offboarding time |
 
 ---
 
@@ -171,6 +183,13 @@ Run interactively. You will be prompted for:
 Offboarding/
 ├── Offboarding.ps1           # Main offboarding pipeline
 ├── UserCopyPermissions.ps1   # Interactive permissions-copy utility
-├── config.json               # Configuration (OUs, paths, O365 app details)
-└── README.md
+├── config.json               # Configuration (OUs, O365 app details)
+├── README.md
+├── Logs/                     # Created automatically at first run
+│   ├── offboarding.log
+│   └── copy_permissions.log
+└── Offboarded Users/          # Created automatically at first run
+    └── <username>/
+        ├── groups.txt
+        └── o365-operations.log
 ```

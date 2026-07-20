@@ -1,8 +1,6 @@
 {
     "SourceOU": "OU=All User Accounts,OU=Company,DC=domain,DC=local",
     "DisabledOU": "OU=Disabled Accounts,OU=Company,DC=domain,DC=local",
-    "OffboardedFolder": "\\\\Server\\Support\\Offboarded Users",
-    "LogFolder": "\\\\Server\\Support\\Logs",
     "Email": {
         "SenderAddress": "email@domain.com.au",
         "Recipients": ["email@domain.com.au"]

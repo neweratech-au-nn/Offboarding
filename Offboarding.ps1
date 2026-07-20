@@ -1,12 +1,49 @@
-﻿# Config File import
-$configFile = "\\utility\Support\Repo\Wests-User-Application\config.json"
+﻿[CmdletBinding()]
+param(
+    # Preview what the script would do (AD changes, mailbox conversion, license removal, summary email)
+    # without making any actual changes. Recommended for validating scope before enabling automation.
+    [switch]$DryRun
+)
+
+# Config File import
+$configFile = Join-Path $PSScriptRoot "config.json"
 $config = Get-Content -Path $configFile | ConvertFrom-Json
 
 $sourceOU = $config.SourceOU
 $disabledOU = $config.DisabledOU
-$offboardFolder = $config.OffboardedFolder
-$logFile = "$offboardFolder\offboarding.log"
+$offboardFolder = Join-Path $PSScriptRoot "Offboarded Users"
+$logFolder = Join-Path $PSScriptRoot "Logs"
+$logFile = Join-Path $logFolder "offboarding.log"
 $offboardedUsers = @()
+
+# Ensure offboard folder exists
+if (!(Test-Path $offboardFolder)) {
+    New-Item -Path $offboardFolder -ItemType Directory | Out-Null
+}
+
+# Ensure log folder exists (created early so logging is available for the module checks below)
+if (!(Test-Path $logFolder)) {
+    New-Item -Path $logFolder -ItemType Directory | Out-Null
+}
+
+# Import required modules up front so a missing dependency fails fast with a clear message
+# instead of failing deep inside a Get-ADUser/Connect-* call.
+$requiredModules = @("ActiveDirectory", "ExchangeOnlineManagement", "Microsoft.Graph")
+foreach ($moduleName in $requiredModules) {
+    try {
+        Import-Module -Name $moduleName -ErrorAction Stop
+    }
+    catch {
+        Add-LogEntry "FATAL: Required module '$moduleName' is not installed or failed to load: $_" "ERROR"
+        Write-Error "Required module '$moduleName' is not installed or failed to load. See $logFile for details."
+        exit 1
+    }
+}
+Add-LogEntry "Required modules loaded: $($requiredModules -join ', ')"
+
+if ($DryRun) {
+    Add-LogEntry "==================== DRY RUN MODE - NO CHANGES WILL BE MADE ====================" "WARNING"
+}
 
 # O365 Configuration
 if (!$config.O365) {
@@ -22,11 +59,6 @@ $certThumbprint = $config.O365.CertificateThumbprint
 if (!$tenantId -or !$organization -or !$appId -or !$certThumbprint) {
     Add-LogEntry "ERROR: O365 configuration incomplete - missing TenantId, Organization, AppId, or CertificateThumbprint" "ERROR"
     exit 1
-}
-
-# Ensure offboard folder exists
-if (!(Test-Path $offboardFolder)) {
-    New-Item -Path $offboardFolder -ItemType Directory
 }
 
 # Email Configuration
@@ -144,10 +176,16 @@ function Convert-MailboxToShared {
         [string]$Username,
         [string]$UserPrincipalName,
         [int]$TimeoutSeconds = 300,
-        [int]$CheckIntervalSeconds = 30
+        [int]$CheckIntervalSeconds = 30,
+        [switch]$DryRun
     )
     
     try {
+        if ($DryRun) {
+            Add-UserLogEntry $Username "[DRYRUN] Would convert mailbox to shared and wait for confirmation"
+            return $true
+        }
+
         Add-UserLogEntry $Username "Starting mailbox conversion to shared mailbox..."
         
         # Convert mailbox to shared
@@ -202,7 +240,8 @@ function Convert-MailboxToShared {
 function Remove-AllUserLicenses {
     param(
         [string]$Username,
-        [string]$UserPrincipalName
+        [string]$UserPrincipalName,
+        [switch]$DryRun
     )
     
     try {
@@ -226,6 +265,11 @@ function Remove-AllUserLicenses {
                 $skuIds += $license.SkuId
             }
             
+            if ($DryRun) {
+                Add-UserLogEntry $Username "[DRYRUN] Would remove $($skuIds.Count) license(s)"
+                return $true
+            }
+
             # Remove all licenses using proper format
             Set-MgUserLicense -UserId $user.Id -AddLicenses @() -RemoveLicenses $skuIds -ErrorAction Stop
             Add-UserLogEntry $Username "Successfully removed all licenses ($($skuIds.Count) license(s))"
@@ -261,7 +305,8 @@ function Disconnect-O365Services {
 function Send-SummaryEmail {
     param(
         [string]$SenderAddress,
-        [string[]]$Recipients
+        [string[]]$Recipients,
+        [switch]$DryRun
     )
 
     if (-not $SenderAddress -or $Recipients.Count -eq 0) {
@@ -331,6 +376,11 @@ $errSection
             SaveToSentItems = $false
         }
 
+        if ($DryRun) {
+            Add-LogEntry "[DRYRUN] Would send summary email to: $($Recipients -join ', ') (Subject: $subject)"
+            return
+        }
+
         Send-MgUserMail -UserId $SenderAddress -BodyParameter $params -ErrorAction Stop
         Add-LogEntry "Summary email sent to: $($Recipients -join ', ')"
     }
@@ -344,6 +394,20 @@ $usersFromSourceOU = Get-ADUser -SearchBase $sourceOU -Filter {Enabled -eq $fals
 #$usersFromDisabledOU = Get-ADUser -SearchBase $disabledOU -Filter * -Properties MemberOf, Manager
 $allUsers = $usersFromSourceOU # + $usersFromDisabledOU
 
+# Build a lookup of direct reports by manager DN once, instead of re-querying the whole
+# SourceOU for every processed user (which was previously O(n^2) against the OU).
+Add-LogEntry "Building manager lookup for direct-report cleanup..."
+$allSourceOUUsers = Get-ADUser -SearchBase $sourceOU -Filter * -Properties Manager
+$directReportsByManager = @{}
+foreach ($u in $allSourceOUUsers) {
+    if ($u.Manager) {
+        if (!$directReportsByManager.ContainsKey($u.Manager)) {
+            $directReportsByManager[$u.Manager] = [System.Collections.Generic.List[object]]::new()
+        }
+        $directReportsByManager[$u.Manager].Add($u)
+    }
+}
+
 # Phase 1: Process AD operations for all disabled users
 foreach ($user in $allUsers) {
     try {
@@ -353,7 +417,7 @@ foreach ($user in $allUsers) {
 
         # Create user folder
         if (!(Test-Path $userFolder)) {
-            New-Item -Path $userFolder -ItemType Directory
+            New-Item -Path $userFolder -ItemType Directory | Out-Null
             Add-LogEntry "Created folder for $username"
         }
 
@@ -364,8 +428,13 @@ foreach ($user in $allUsers) {
 
         foreach ($group in $groups) {
             try {
-                Remove-ADGroupMember -Identity $group -Members $user -Confirm:$false
-                Add-LogEntry "Removed $username from group $($group.Name)"
+                if ($DryRun) {
+                    Add-LogEntry "[DRYRUN] Would remove $username from group $($group.Name)"
+                }
+                else {
+                    Remove-ADGroupMember -Identity $group -Members $user -Confirm:$false -ErrorAction Stop
+                    Add-LogEntry "Removed $username from group $($group.Name)"
+                }
             } catch {
                 Add-LogEntry "Failed to remove $username from group $($group.Name): $_" "ERROR"
             }
@@ -373,17 +442,35 @@ foreach ($user in $allUsers) {
         $script:userResults[$username].GroupsRemoved = $groups.Count
 
         # Clear manager attribute
-        Set-ADUser -Identity $user.DistinguishedName -Manager $null
-        Add-LogEntry "Cleared manager attribute for $username"
+        try {
+            if ($DryRun) {
+                Add-LogEntry "[DRYRUN] Would clear manager attribute for $username"
+            }
+            else {
+                Set-ADUser -Identity $user.DistinguishedName -Manager $null -ErrorAction Stop
+                Add-LogEntry "Cleared manager attribute for $username"
+            }
+        }
+        catch {
+            Add-LogEntry "Failed to clear manager attribute for ${username}: $_" "ERROR"
+        }
 
         # Clear direct reports (remove this user as manager from others)
-        $directReports = Get-ADUser -SearchBase $sourceOU -Filter * -Properties Manager |
-            Where-Object { $_.Manager -eq $user.DistinguishedName }
-
+        $directReports = if ($directReportsByManager.ContainsKey($user.DistinguishedName)) { $directReportsByManager[$user.DistinguishedName] } else { @() }
 
         foreach ($report in $directReports) {
-            Set-ADUser -Identity $report.DistinguishedName -Manager $null
-            Add-LogEntry "Cleared $username as manager for direct report $($report.SamAccountName)"
+            try {
+                if ($DryRun) {
+                    Add-LogEntry "[DRYRUN] Would clear $username as manager for direct report $($report.SamAccountName)"
+                }
+                else {
+                    Set-ADUser -Identity $report.DistinguishedName -Manager $null -ErrorAction Stop
+                    Add-LogEntry "Cleared $username as manager for direct report $($report.SamAccountName)"
+                }
+            }
+            catch {
+                Add-LogEntry "Failed to clear $username as manager for direct report $($report.SamAccountName): $_" "ERROR"
+            }
         }
 
         
@@ -397,17 +484,27 @@ foreach ($user in $allUsers) {
                 # Build a unique CN – include sAMAccountName and a tag
                 $newCN = "Disabled - $($user.SamAccountName) - $($user.Name)"
 
-                # Rename the object to avoid RDN collision
-                Rename-ADObject -Identity $user.DistinguishedName -NewName $newCN -ErrorAction Stop
-                Add-LogEntry "Renamed RDN for $($user.SamAccountName) to '$newCN' to avoid CN conflict in Disabled OU"
-            
-                # Refresh the DN after rename (DN changes when CN changes)
-                $user = Get-ADUser -Identity $user.SamAccountName
+                if ($DryRun) {
+                    Add-LogEntry "[DRYRUN] Would rename RDN for $($user.SamAccountName) to '$newCN' to avoid CN conflict in Disabled OU"
+                }
+                else {
+                    # Rename the object to avoid RDN collision
+                    Rename-ADObject -Identity $user.DistinguishedName -NewName $newCN -ErrorAction Stop
+                    Add-LogEntry "Renamed RDN for $($user.SamAccountName) to '$newCN' to avoid CN conflict in Disabled OU"
+
+                    # Refresh the DN after rename (DN changes when CN changes)
+                    $user = Get-ADUser -Identity $user.SamAccountName
+                }
             }
 
-            # Now move into the Disabled OU
-            Move-ADObject -Identity $user.DistinguishedName -TargetPath $disabledOU -ErrorAction Stop
-            Add-LogEntry "Moved $($user.SamAccountName) to Disabled Accounts OU"
+            if ($DryRun) {
+                Add-LogEntry "[DRYRUN] Would move $($user.SamAccountName) to Disabled Accounts OU"
+            }
+            else {
+                # Now move into the Disabled OU
+                Move-ADObject -Identity $user.DistinguishedName -TargetPath $disabledOU -ErrorAction Stop
+                Add-LogEntry "Moved $($user.SamAccountName) to Disabled Accounts OU"
+            }
             }
         catch {
             Add-LogEntry "Failed to move $($user.SamAccountName) to Disabled OU: $_" "ERROR"
@@ -442,12 +539,12 @@ if ($offboardedUsers.Count -gt 0) {
                 Add-UserLogEntry $username "User Principal Name: $userPrincipalName"
                 
                 # Step 1: Convert mailbox to shared
-                $mailboxConverted = Convert-MailboxToShared -Username $username -UserPrincipalName $userPrincipalName
+                $mailboxConverted = Convert-MailboxToShared -Username $username -UserPrincipalName $userPrincipalName -DryRun:$DryRun
                 $script:userResults[$username].MailboxConverted = if ($mailboxConverted) { "Success" } else { "Failed" }
 
                 # Step 2: Remove licenses only if mailbox conversion was successful
                 if ($mailboxConverted) {
-                    $licensesRemoved = Remove-AllUserLicenses -Username $username -UserPrincipalName $userPrincipalName
+                    $licensesRemoved = Remove-AllUserLicenses -Username $username -UserPrincipalName $userPrincipalName -DryRun:$DryRun
                     $script:userResults[$username].LicensesRemoved = if ($licensesRemoved) { "Success" } else { "Failed" }
 
                     if ($licensesRemoved) {
@@ -466,7 +563,7 @@ if ($offboardedUsers.Count -gt 0) {
             }
         }
         
-        Send-SummaryEmail -SenderAddress $emailSender -Recipients $emailRecipients
+        Send-SummaryEmail -SenderAddress $emailSender -Recipients $emailRecipients -DryRun:$DryRun
         Disconnect-O365Services
     }
     else {
