@@ -81,6 +81,12 @@ Install-Module -Name Microsoft.Graph
 Install-Module -Name ActiveDirectory  # part of RSAT
 ```
 
+> [!NOTE]
+> **Most installs of this script end up running on a Domain Controller**, since that's often the only server with RSAT/`ActiveDirectory` already available. A few things to keep in mind if that's your case:
+> - The `ActiveDirectory` module ships in-box on a DC (part of the AD DS role) — no separate install needed there.
+> - DCs are frequently hardened with no direct outbound internet access, which blocks both `Install-Module` and the script's own calls to Exchange Online/Graph — you may need a proxy, or to install modules offline (see [SETUP.md](SETUP.md#3-install-required-powershell-modules)).
+> - Local admin rights on a DC **are** Domain Admin rights — don't grant the scheduled task's run-as account local admin/interactive logon there just for convenience (see [SETUP.md](SETUP.md#7-choose-the-task-scheduler-run-as-account)).
+
 ### Azure AD App Registration
 
 `Offboarding.ps1` authenticates to Microsoft 365 using a registered Entra ID application with **certificate-based (non-interactive) authentication**. The app requires the following **application permissions**:

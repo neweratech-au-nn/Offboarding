@@ -14,6 +14,13 @@ Pick a domain-joined Windows Server (or workstation) that will run the scheduled
 
 > This guide assumes Windows PowerShell 5.1 (the in-box version on Windows Server), since that's the most common environment for RSAT/ActiveDirectory + these modules. If you're running PowerShell 7+, install the same modules with `-Scope AllUsers` in a PS7 session and launch the scheduled task with `pwsh.exe` instead of `powershell.exe` (see step 6).
 
+> [!NOTE]
+> **Running this on a Domain Controller?** Most small/medium environments end up hosting this on a DC rather than a dedicated member server, since that's often the only server with RSAT/AD tools already installed. That's fine, but keep in mind:
+> - A DC has no distinction between "local administrator" and "Domain Admin" — local admin rights on a DC **are** Domain Admin rights. Be extra deliberate about which accounts get local admin/interactive logon there (see the run-as account warning in step 7).
+> - DCs are frequently locked down with no direct outbound internet access (by design/hardening policy). If that's the case here, you'll need a proxy for `Install-Module`/Graph &amp; Exchange Online traffic, or install modules offline (see step 3).
+> - If this is Windows Server **Core** (no desktop shell), the Task Scheduler GUI steps in step 8 aren't available — use the PowerShell (`Register-ScheduledTask`) method instead.
+> - Since a DC's availability affects the whole domain, prefer scheduling runs during low-traffic hours and keep an eye on the task's history/duration over time.
+
 ---
 
 ## 2. Copy the repo to the server
@@ -43,6 +50,17 @@ If `ActiveDirectory` isn't available as a module, enable RSAT instead:
 ```powershell
 Install-WindowsFeature -Name RSAT-AD-PowerShell
 ```
+
+> [!NOTE]
+> **On a Domain Controller**, the `ActiveDirectory` module already ships in-box as part of the AD DS role (it's the `RSAT-AD-PowerShell` Windows feature, which is enabled automatically) — you can skip that line entirely and just confirm it with `Get-Module -ListAvailable ActiveDirectory`.
+>
+> `Install-Module -Name Microsoft.Graph` pulls in a large number of sub-modules. On a sensitive server like a DC, consider installing only the specific sub-modules this script actually uses, to reduce footprint:
+> ```powershell
+> Install-Module -Name Microsoft.Graph.Authentication, Microsoft.Graph.Users, `
+>     Microsoft.Graph.Users.Actions, Microsoft.Graph.Identity.SignIns, `
+>     Microsoft.Graph.Groups, Microsoft.Graph.Mail -Scope AllUsers
+> ```
+> If the DC has no direct outbound internet access (common on hardened DCs), either configure a proxy for `Install-Module` (`-Proxy`/`-ProxyCredential`), or run `Save-Module -Name <name> -Path <folder>` on a machine that does have internet access and copy the resulting folder(s) into a module path on the DC (e.g. `C:\Program Files\WindowsPowerShell\Modules`).
 
 ---
 
@@ -187,6 +205,9 @@ The task needs an account with:
 - **"Log on as a batch job"** right (Task Scheduler grants this automatically when you enter credentials while creating the task)
 
 A dedicated service account (e.g. `svc-offboarding`) with the above delegated permissions is recommended over using a personal admin account or the `SYSTEM` account (SYSTEM has no network identity, so it can't authenticate to a domain controller in another forest/trust scenario, and its cert access is limited to what's under its own computer identity — it does work for local AD/local cert-store access on the box itself, but a dedicated service account is easier to audit and rotate).
+
+> [!WARNING]
+> **If the host server is itself a Domain Controller**, there is no such thing as a "local admin" account that isn't also a Domain Admin. Do **not** add the service account to the DC's local Administrators group (or Domain Admins) just to make the certificate/Task Scheduler steps easier — that grants it full domain compromise potential, far beyond what this script needs. The delegated AD permissions above plus the private-key grant in step 7.1 (which only needs local admin *once*, to configure it — not for the account itself to hold) are sufficient. "Log on as a batch job" and "Run whether user is logged on or not" do not require admin rights.
 
 ### 7.1 Grant the run-as account access to the certificate's private key
 
