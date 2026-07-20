@@ -10,11 +10,12 @@
 
 ## 📋 Overview
 
-The solution consists of two scripts:
+The solution consists of three scripts:
 
 | Script | Type | Purpose |
 |---|---|---|
 | `Offboarding.ps1` | Scheduled / automated | Full offboarding pipeline — AD cleanup + M365 operations |
+| `Disable-InactiveUsers.ps1` | Scheduled / automated (optional) | Scans for enabled users inactive beyond a configured threshold and disables them |
 | `UserCopyPermissions.ps1` | Interactive | Copy AD group memberships from an offboarded user to a replacement |
 
 ---
@@ -52,6 +53,21 @@ For each user processed in Phase 1:
 10. Sends a **Microsoft Teams webhook notification** if enabled in `config.json` (only when users were offboarded or errors occurred — not on empty no-op runs)
 
 > Each user also receives an individual `o365-operations.log` in their folder.
+
+---
+
+### `Disable-InactiveUsers.ps1`
+
+An optional, independently-scheduled script (daily is recommended — see [SETUP.md](SETUP.md)) that finds accounts nobody's using anymore and disables them, so they naturally flow into `Offboarding.ps1`'s scope on its next run (or wait for manual review — see below).
+
+1. Scans all **enabled** users in `SourceOU`
+2. Skips anyone in a configured excluded group (`Inactivity.ExcludedGroups`, resolved recursively) or excluded OU (`Inactivity.ExcludedOUs`) — use this for service accounts, break-glass accounts, execs on approved extended leave, etc.
+3. Determines each user's last activity date from on-prem AD's `LastLogonTimestamp`, and optionally also Microsoft Entra ID's sign-in logs via Graph (`Inactivity.CheckEntraSignIn`) — taking whichever source is more recent, since cloud-only auth (Teams/OWA/mobile) doesn't always update the on-prem attribute
+4. Accounts that have **never signed in** anywhere fall back to their AD creation date (`whenCreated`), so brand-new accounts aren't disabled on day one
+5. Disables any account whose last activity is older than `Inactivity.ThresholdDays`
+6. If `Inactivity.AutoFeedToOffboarding` is `false` (the default), newly-disabled accounts are also added to the `Inactivity.PendingReviewGroup` AD group — `Offboarding.ps1` excludes members of this group from its disabled-user sweep, so a human has to explicitly move/remove them from that group before the full offboarding pipeline (mailbox conversion, license removal, session revocation, etc.) runs against them. Set it to `true` to skip this safety gate and let `Offboarding.ps1` process them automatically on its next run.
+
+> This script only disables accounts — it does not send a notification email. Review `inactive-users.log` (or the AD group named in `Inactivity.PendingReviewGroup`) to see what it's found/changed.
 
 ---
 
@@ -104,6 +120,8 @@ Install-Module -Name ActiveDirectory  # part of RSAT
 
 > [!NOTE]
 > The sender mailbox account must also hold an Exchange Online admin role (e.g. **Exchange Administrator**) to send mail via `Send-MgUserMail`.
+>
+> `Disable-InactiveUsers.ps1` only needs the `ActiveDirectory` module by default. If you enable `Inactivity.CheckEntraSignIn`, it also needs Microsoft Graph's `AuditLog.Read.All` application permission (to read `signInActivity`), plus an **Entra ID P1 or P2** license in the tenant — the `signInActivity` property is not populated without one.
 
 ### Authentication Certificate
 
@@ -132,6 +150,15 @@ Edit `config.json` before first use:
         "TeamsWebhookEnabled": false,
         "TeamsWebhookUrl":     ""
     },
+    "Inactivity": {
+        "Enabled":               true,
+        "ThresholdDays":         90,
+        "CheckEntraSignIn":      false,
+        "AutoFeedToOffboarding": false,
+        "PendingReviewGroup":    "Pending-Offboard-Review",
+        "ExcludedGroups":       ["Do-Not-Disable"],
+        "ExcludedOUs":          ["OU=Service Accounts,OU=Company,DC=domain,DC=local"]
+    },
     "O365": {
         "TenantId":             "<Entra tenant GUID>",
         "Organization":         "<tenant>.onmicrosoft.com",
@@ -143,13 +170,20 @@ Edit `config.json` before first use:
 
 | Key | Description |
 |---|---|
-| `SourceOU` | The OU scanned for disabled users to offboard |
+| `SourceOU` | The OU scanned for disabled users to offboard, and for enabled users to check for inactivity |
 | `DisabledOU` | Target OU that offboarded accounts are moved to |
 | `Email.SenderAddress` | UPN of the mailbox used to send the summary email |
 | `Email.Recipients` | Array of addresses that receive the summary email |
 | `AutoReply.Enabled` | `true`/`false` — whether to set an out-of-office auto-reply on each offboarded user's mailbox, using [`OOO-Template.txt`](OOO-Template.txt) |
 | `Notifications.TeamsWebhookEnabled` | `true`/`false` — whether to send a Microsoft Teams webhook notification after each run |
 | `Notifications.TeamsWebhookUrl` | The Teams channel's [incoming webhook URL](https://learn.microsoft.com/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook) |
+| `Inactivity.Enabled` | `true`/`false` — whether `Disable-InactiveUsers.ps1` scans/disables anything when run |
+| `Inactivity.ThresholdDays` | Number of days of inactivity before an account is disabled |
+| `Inactivity.CheckEntraSignIn` | `true`/`false` — also check Entra ID sign-in logs via Graph (needs `AuditLog.Read.All` + Entra ID P1/P2), using whichever source (AD or Entra) is more recent |
+| `Inactivity.AutoFeedToOffboarding` | `true`/`false` — whether accounts disabled for inactivity are automatically picked up by `Offboarding.ps1`'s next run, or held back for manual review |
+| `Inactivity.PendingReviewGroup` | Name of the AD group inactivity-disabled accounts are added to when `AutoFeedToOffboarding` is `false`; `Offboarding.ps1` excludes its members from processing |
+| `Inactivity.ExcludedGroups` | Array of AD security group names to exclude from inactivity scanning (resolved recursively) |
+| `Inactivity.ExcludedOUs` | Array of OU distinguished names to exclude from inactivity scanning |
 | `O365.TenantId` | Entra ID tenant GUID |
 | `O365.Organization` | Primary `.onmicrosoft.com` domain |
 | `O365.AppId` | Client ID of the app registration |
@@ -202,6 +236,20 @@ Edit [`OOO-Template.txt`](OOO-Template.txt) in the repo root — it's a plain-te
 
 The same rendered message is used for both the internal and external auto-reply. If the template file is missing, the script logs a warning and skips the auto-reply for that run rather than failing.
 
+### Disabling inactive users
+
+```powershell
+.\Disable-InactiveUsers.ps1
+```
+
+Designed to run as its **own scheduled task**, separate from `Offboarding.ps1` — daily is plenty, since inactivity doesn't need hourly granularity (see [SETUP.md](SETUP.md)). Also supports `-DryRun` to preview which accounts would be disabled without changing anything:
+
+```powershell
+.\Disable-InactiveUsers.ps1 -DryRun
+```
+
+Review `inactive-users.log` in the `Logs` folder afterward. If `Inactivity.Enabled` is `false` in `config.json`, the script exits immediately without scanning.
+
 ---
 
 ## 📄 Logging
@@ -210,6 +258,7 @@ The same rendered message is used for both the internal and external auto-reply.
 |---|---|---|
 | `offboarding.log` | `Logs\` | Main run log — AD and M365 pipeline events |
 | `offboarding-manifest-<timestamp>.csv` / `.json` | `Logs\` | Structured per-run manifest (one row/object per user) for reporting or compliance evidence |
+| `inactive-users.log` | `Logs\` | Run log for `Disable-InactiveUsers.ps1` — who was scanned, skipped, and disabled |
 | `o365-operations.log` | `Offboarded Users\<username>\` | Per-user Exchange/Graph operation detail |
 | `copy_permissions.log` | `Logs\` | Output from `UserCopyPermissions.ps1` |
 | `groups.txt` | `Offboarded Users\<username>\` | AD group memberships captured at offboarding time |
@@ -222,6 +271,7 @@ The same rendered message is used for both the internal and external auto-reply.
 ```
 Offboarding/
 ├── Offboarding.ps1           # Main offboarding pipeline
+├── Disable-InactiveUsers.ps1 # Optional inactivity-based auto-disable script
 ├── UserCopyPermissions.ps1   # Interactive permissions-copy utility
 ├── config.json               # Configuration (OUs, O365 app details, feature toggles)
 ├── OOO-Template.txt           # Customizable auto-reply message template
@@ -230,6 +280,7 @@ Offboarding/
 │   ├── offboarding.log
 │   ├── offboarding-manifest-<timestamp>.csv
 │   ├── offboarding-manifest-<timestamp>.json
+│   ├── inactive-users.log
 │   └── copy_permissions.log
 └── Offboarded Users/          # Created automatically at first run
     └── <username>/

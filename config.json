@@ -12,6 +12,15 @@
         "TeamsWebhookEnabled": false,
         "TeamsWebhookUrl": ""
     },
+    "Inactivity": {
+        "Enabled": true,
+        "ThresholdDays": 90,
+        "CheckEntraSignIn": false,
+        "AutoFeedToOffboarding": false,
+        "PendingReviewGroup": "Pending-Offboard-Review",
+        "ExcludedGroups": ["Do-Not-Disable"],
+        "ExcludedOUs": ["OU=Service Accounts,OU=Company,DC=domain,DC=local"]
+    },
     "O365": {
         "TenantId": "Step X of Set-up",
         "Organization": "Step X of Set-up",

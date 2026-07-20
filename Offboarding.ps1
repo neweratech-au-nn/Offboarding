@@ -73,6 +73,10 @@ $autoReplyTemplatePath = Join-Path $PSScriptRoot "OOO-Template.txt"
 $teamsWebhookEnabled = [bool]$config.Notifications.TeamsWebhookEnabled
 $teamsWebhookUrl     = $config.Notifications.TeamsWebhookUrl
 
+# Inactivity Automation Configuration (coordinates with Disable-InactiveUsers.ps1)
+$inactivityAutoFeed           = [bool]$config.Inactivity.AutoFeedToOffboarding
+$inactivityPendingReviewGroup = $config.Inactivity.PendingReviewGroup
+
 # Summary tracking
 $script:userResults = @{}
 $script:runErrors   = [System.Collections.Generic.List[string]]::new()
@@ -671,6 +675,19 @@ $errSection
 $usersFromSourceOU = Get-ADUser -SearchBase $sourceOU -Filter {Enabled -eq $false} -Properties MemberOf, Manager
 #$usersFromDisabledOU = Get-ADUser -SearchBase $disabledOU -Filter * -Properties MemberOf, Manager
 $allUsers = $usersFromSourceOU # + $usersFromDisabledOU
+
+# Exclude users disabled by Disable-InactiveUsers.ps1 that are pending manual review (unless
+# AutoFeedToOffboarding is enabled in config.json) - these shouldn't be swept into a full
+# offboarding pipeline run until a human confirms the account is actually meant to leave.
+if (!$inactivityAutoFeed -and $inactivityPendingReviewGroup) {
+    try {
+        $pendingReviewGroupDN = (Get-ADGroup -Identity $inactivityPendingReviewGroup -ErrorAction Stop).DistinguishedName
+        $allUsers = @($allUsers | Where-Object { $_.MemberOf -notcontains $pendingReviewGroupDN })
+    }
+    catch {
+        Add-LogEntry "Could not resolve pending-review group '$inactivityPendingReviewGroup' - no exclusion applied: $_" "WARNING"
+    }
+}
 
 # Build a lookup of direct reports by manager DN once, instead of re-querying the whole
 # SourceOU for every processed user (which was previously O(n^2) against the OU).

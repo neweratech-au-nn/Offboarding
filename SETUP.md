@@ -1,6 +1,6 @@
 # 🛠️ Setup Guide
 
-Step-by-step instructions to deploy `Offboarding.ps1` (and `UserCopyPermissions.ps1`) on a Windows server and automate it with Task Scheduler.
+Step-by-step instructions to deploy `Offboarding.ps1` (and `UserCopyPermissions.ps1`, plus the optional `Disable-InactiveUsers.ps1`) on a Windows server and automate it with Task Scheduler.
 
 ---
 
@@ -25,7 +25,7 @@ Pick a domain-joined Windows Server (or workstation) that will run the scheduled
 
 ## 2. Copy the repo to the server
 
-Copy this whole folder (`Offboarding.ps1`, `UserCopyPermissions.ps1`, `config.json`, `OOO-Template.txt`, `README.md`) to a permanent location on the server. It is **recommended to use**:
+Copy this whole folder (`Offboarding.ps1`, `UserCopyPermissions.ps1`, `Disable-InactiveUsers.ps1`, `config.json`, `OOO-Template.txt`, `README.md`) to a permanent location on the server. It is **recommended to use**:
 
 ```
 C:\Scripts\Offboarding\
@@ -121,6 +121,9 @@ Go to **API permissions** → **Add a permission**:
 
 After adding all of these, click **Grant admin consent for `<tenant>`** and confirm. Every permission should show a green "Granted" status.
 
+> [!NOTE]
+> Only add `AuditLog.Read.All` if you plan to enable `Inactivity.CheckEntraSignIn` in `config.json` (see step 5 and step 11) — it's not needed for the core offboarding pipeline.
+
 ### 4.5 Assign an Exchange Online role to the app
 
 `Exchange.ManageAsApp` alone isn't enough — the app also needs an Exchange RBAC role:
@@ -153,6 +156,15 @@ Edit `config.json` in the repo folder:
         "TeamsWebhookEnabled": false,
         "TeamsWebhookUrl":     ""
     },
+    "Inactivity": {
+        "Enabled":               true,
+        "ThresholdDays":         90,
+        "CheckEntraSignIn":      false,
+        "AutoFeedToOffboarding": false,
+        "PendingReviewGroup":    "Pending-Offboard-Review",
+        "ExcludedGroups":       ["Do-Not-Disable"],
+        "ExcludedOUs":          ["OU=Service Accounts,OU=Company,DC=domain,DC=local"]
+    },
     "O365": {
         "TenantId":              "<Directory (tenant) ID from step 4.2>",
         "Organization":          "<yourtenant>.onmicrosoft.com",
@@ -171,6 +183,8 @@ Confirm:
 > To enable Teams notifications, set `Notifications.TeamsWebhookEnabled` to `true` and set `Notifications.TeamsWebhookUrl` to a channel's [incoming webhook URL](https://learn.microsoft.com/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook) (Teams channel → **⋯** → **Connectors** → **Incoming Webhook**). Leave `TeamsWebhookEnabled` as `false` if you don't want this notification.
 >
 > To customize the auto-reply message sent to offboarded users' contacts, edit [`OOO-Template.txt`](OOO-Template.txt) in the repo root. Set `AutoReply.Enabled` to `false` to disable this feature entirely.
+>
+> The `Inactivity` section configures the separate, optional `Disable-InactiveUsers.ps1` script — see step 11 for the full setup (including the AD groups it needs) before enabling it.
 
 ---
 
@@ -297,3 +311,60 @@ Register-ScheduledTask -TaskName "AD User Offboarding" `
 - Rotate/review the service account's AD delegated permissions periodically
 - Periodically clear old folders under `Offboarded Users` (next to the scripts) per your data retention policy
 - Periodically rotate/archive old files under `Logs` (next to the scripts) per your data retention policy
+- If using `Disable-InactiveUsers.ps1` with `AutoFeedToOffboarding` set to `false`, periodically review membership of the `Inactivity.PendingReviewGroup` AD group and remove/action accounts as appropriate — they'll sit there indefinitely until a human does
+
+---
+
+## 11. (Optional) Set up automatic inactivity-based disabling
+
+`Disable-InactiveUsers.ps1` is a separate, optional script that disables AD accounts that haven't signed in for a configurable number of days. It shares `config.json` with `Offboarding.ps1` and lives in the same folder, but runs on its **own schedule** — daily is sufficient (inactivity doesn't need hourly checking).
+
+### 11.1 Create the required AD groups
+
+Before enabling it, create the AD security groups referenced in `config.json`:
+
+- **`Inactivity.PendingReviewGroup`** (e.g. `Pending-Offboard-Review`) — only needed if `AutoFeedToOffboarding` is `false`. Accounts disabled for inactivity are added here so `Offboarding.ps1` skips them until a human removes them from the group (or deletes them from it once reviewed).
+- Any groups listed in **`Inactivity.ExcludedGroups`** (e.g. `Do-Not-Disable`) — add service accounts, break-glass accounts, or anyone else who should never be auto-disabled, regardless of how long since they last signed in.
+
+```powershell
+New-ADGroup -Name "Pending-Offboard-Review" -GroupScope Global -GroupCategory Security -Path "OU=Groups,OU=Company,DC=domain,DC=local"
+New-ADGroup -Name "Do-Not-Disable" -GroupScope Global -GroupCategory Security -Path "OU=Groups,OU=Company,DC=domain,DC=local"
+```
+
+> [!NOTE]
+> If `PendingReviewGroup` doesn't exist (or the run-as account can't write to it), the script still disables the account — it just logs a warning and skips adding it to the group. It's not a hard dependency, but without it and with `AutoFeedToOffboarding: false`, there's no automatic exclusion from `Offboarding.ps1`'s next sweep, so create it before going live.
+
+### 11.2 Test manually with `-DryRun`
+
+```powershell
+cd C:\Scripts\Offboarding
+.\Disable-InactiveUsers.ps1 -DryRun
+```
+
+Review `Logs\inactive-users.log` and confirm the candidate list (who it *would* disable) looks right before removing `-DryRun`.
+
+### 11.3 Create a separate daily Scheduled Task
+
+Same run-as account, certificate, and folder permissions as `Offboarding.ps1` (steps 6–7) apply here too — reuse the same service account rather than creating a second one.
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "powershell.exe" `
+    -Argument '-NoProfile -ExecutionPolicy Bypass -File "C:\Scripts\Offboarding\Disable-InactiveUsers.ps1"' `
+    -WorkingDirectory "C:\Scripts\Offboarding"
+
+$trigger = New-ScheduledTaskTrigger -Daily -At "3:00AM"
+
+$settings = New-ScheduledTaskSettingsSet `
+    -MultipleInstances IgnoreNew `
+    -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 10) `
+    -StartWhenAvailable
+
+Register-ScheduledTask -TaskName "AD Inactive User Disable" `
+    -Action $action -Trigger $trigger -Settings $settings `
+    -User "DOMAIN\svc-offboarding" -Password "<enter at runtime prompt>" `
+    -RunLevel Highest
+```
+
+Or via the Task Scheduler GUI, following the same steps as step 8 but pointing the action at `Disable-InactiveUsers.ps1` and using a daily (non-repeating) trigger at an off-peak time instead of hourly.
+
+Verify the same way as step 9 — trigger the task manually, check `Logs\inactive-users.log`, and confirm accounts appear in `Inactivity.PendingReviewGroup` as expected (if `AutoFeedToOffboarding` is `false`).
