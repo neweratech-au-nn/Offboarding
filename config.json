@@ -1,11 +1,25 @@
 {
     "SourceOU": "OU=All User Accounts,OU=Company,DC=domain,DC=local",
     "DisabledOU": "OU=Disabled Accounts,OU=Company,DC=domain,DC=local",
-    "OffboardedFolder": "\\\\Server\\Support\\Offboarded Users",
-    "LogFolder": "\\\\Server\\Support\\Logs",
     "Email": {
         "SenderAddress": "email@domain.com.au",
         "Recipients": ["email@domain.com.au"]
+    },
+    "AutoReply": {
+        "Enabled": true
+    },
+    "Notifications": {
+        "TeamsWebhookEnabled": false,
+        "TeamsWebhookUrl": ""
+    },
+    "Inactivity": {
+        "Enabled": true,
+        "ThresholdDays": 90,
+        "CheckEntraSignIn": false,
+        "AutoFeedToOffboarding": false,
+        "PendingReviewGroup": "Pending-Offboard-Review",
+        "ExcludedGroups": ["Do-Not-Disable"],
+        "ExcludedOUs": ["OU=Service Accounts,OU=Company,DC=domain,DC=local"]
     },
     "O365": {
         "TenantId": "Step X of Set-up",
