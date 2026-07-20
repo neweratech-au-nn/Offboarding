@@ -5,6 +5,13 @@
         "SenderAddress": "email@domain.com.au",
         "Recipients": ["email@domain.com.au"]
     },
+    "AutoReply": {
+        "Enabled": true
+    },
+    "Notifications": {
+        "TeamsWebhookEnabled": false,
+        "TeamsWebhookUrl": ""
+    },
     "O365": {
         "TenantId": "Step X of Set-up",
         "Organization": "Step X of Set-up",

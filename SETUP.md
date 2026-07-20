@@ -18,7 +18,7 @@ Pick a domain-joined Windows Server (or workstation) that will run the scheduled
 
 ## 2. Copy the repo to the server
 
-Copy this whole folder (`Offboarding.ps1`, `UserCopyPermissions.ps1`, `config.json`, `README.md`) to a permanent location on the server. It is **recommended to use**:
+Copy this whole folder (`Offboarding.ps1`, `UserCopyPermissions.ps1`, `config.json`, `OOO-Template.txt`, `README.md`) to a permanent location on the server. It is **recommended to use**:
 
 ```
 C:\Scripts\Offboarding\
@@ -93,11 +93,15 @@ Go to **API permissions** → **Add a permission**:
 - `User.Read.All`
 - `User.ReadWrite.All`
 - `Mail.Send`
+- `User.RevokeSessions.All` — revoke active sign-in sessions/refresh tokens
+- `UserAuthenticationMethod.ReadWrite.All` — remove registered MFA/authentication methods
+- `GroupMember.ReadWrite.All` — remove the user from cloud-only Microsoft 365 Groups/Teams
+- `Group.Read.All` — check a group's on-prem sync status and ownership before removing membership
 
 **APIs my organization uses → Office 365 Exchange Online → Application permissions:**
 - `Exchange.ManageAsApp`
 
-After adding all four, click **Grant admin consent for `<tenant>`** and confirm. Every permission should show a green "Granted" status.
+After adding all of these, click **Grant admin consent for `<tenant>`** and confirm. Every permission should show a green "Granted" status.
 
 ### 4.5 Assign an Exchange Online role to the app
 
@@ -124,6 +128,13 @@ Edit `config.json` in the repo folder:
         "SenderAddress": "notifications@domain.com.au",
         "Recipients":    ["it@domain.com.au"]
     },
+    "AutoReply": {
+        "Enabled": true
+    },
+    "Notifications": {
+        "TeamsWebhookEnabled": false,
+        "TeamsWebhookUrl":     ""
+    },
     "O365": {
         "TenantId":              "<Directory (tenant) ID from step 4.2>",
         "Organization":          "<yourtenant>.onmicrosoft.com",
@@ -137,6 +148,11 @@ Confirm:
 - `SourceOU` / `DisabledOU` are valid distinguished names in your AD (use `dsquery` or ADUC to copy the exact DN)
 - The run-as account (step 6) has write access to the deployment folder, since `Offboarded Users` and `Logs` are created automatically next to the scripts on first run
 - `SenderAddress` is a real, licensed mailbox in your tenant
+
+> [!TIP]
+> To enable Teams notifications, set `Notifications.TeamsWebhookEnabled` to `true` and set `Notifications.TeamsWebhookUrl` to a channel's [incoming webhook URL](https://learn.microsoft.com/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook) (Teams channel → **⋯** → **Connectors** → **Incoming Webhook**). Leave `TeamsWebhookEnabled` as `false` if you don't want this notification.
+>
+> To customize the auto-reply message sent to offboarded users' contacts, edit [`OOO-Template.txt`](OOO-Template.txt) in the repo root. Set `AutoReply.Enabled` to `false` to disable this feature entirely.
 
 ---
 

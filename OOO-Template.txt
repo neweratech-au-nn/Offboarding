@@ -1,0 +1,8 @@
+Thank you for your email.
+
+{DisplayName} is no longer with the company and is unable to respond to your message.
+
+For urgent inquiries, please contact {ManagerName} ({ManagerEmail}).
+
+Kind regards,
+IT Team

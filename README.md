@@ -1,6 +1,6 @@
 # 🚪 Offboarding
 
-> Automates the end-to-end offboarding process for disabled Active Directory users — covering AD cleanup, Exchange Online mailbox conversion, Microsoft 365 license removal, and HTML summary email reporting.
+> Automates the end-to-end offboarding process for disabled Active Directory users — covering AD cleanup, Microsoft 365 Group/Teams cleanup, Exchange Online mailbox conversion and auto-reply, session/MFA revocation, Microsoft 365 license removal, and HTML/Teams/CSV/JSON reporting.
 
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-blue?logo=powershell&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20Server-0078D4?logo=windows&logoColor=white)
@@ -42,8 +42,14 @@ For each user processed in Phase 1:
 
 1. Connects to **Exchange Online** and **Microsoft Graph** using certificate-based authentication (no interactive sign-in)
 2. Converts the user's mailbox to a **Shared Mailbox**, polling until confirmed (up to 5 minutes)
-3. Removes all assigned **Microsoft 365 licenses** (only after successful mailbox conversion)
-4. Sends an **HTML summary email** via Microsoft Graph with a per-user results table and error list
+3. Sets an **out-of-office auto-reply** on the mailbox, built from the customizable [`OOO-Template.txt`](OOO-Template.txt) template (if `AutoReply.Enabled` is `true`)
+4. Removes all assigned **Microsoft 365 licenses** (only after successful mailbox conversion)
+5. **Revokes all active sign-in sessions and refresh tokens** (`Revoke-MgUserSignInSession`) so existing sessions/cached tokens are immediately invalidated — disabling the AD account alone does not do this for cloud sessions
+6. **Removes registered MFA/authentication methods** (Authenticator app, phone, FIDO2, Windows Hello, etc.) so cached devices can no longer complete MFA
+7. **Removes the user from cloud-only Microsoft 365 Groups/Teams** — `Remove-ADGroupMember` in Phase 1 only touches on-prem AD-synced groups, so cloud-native group/Team memberships need a separate Graph call. Results are saved to `m365-groups.txt` in the user's folder. If the user is the sole owner of a group/Team, it's skipped and flagged for manual review (to avoid orphaning it).
+8. Sends an **HTML summary email** via Microsoft Graph with a per-user results table and error list
+9. Exports a **CSV + JSON manifest** of the run to the `Logs` folder for reporting/compliance evidence
+10. Sends a **Microsoft Teams webhook notification** if enabled in `config.json` (only when users were offboarded or errors occurred — not on empty no-op runs)
 
 > Each user also receives an individual `o365-operations.log` in their folder.
 
@@ -84,7 +90,11 @@ Install-Module -Name ActiveDirectory  # part of RSAT
 | Microsoft Graph | `User.Read.All` | Read user objects |
 | Microsoft Graph | `User.ReadWrite.All` | Remove licenses |
 | Microsoft Graph | `Mail.Send` | Send the summary email |
-| Exchange Online | `Exchange.ManageAsApp` | Convert mailbox to shared |
+| Microsoft Graph | `User.RevokeSessions.All` | Revoke active sign-in sessions/refresh tokens |
+| Microsoft Graph | `UserAuthenticationMethod.ReadWrite.All` | Remove registered MFA/authentication methods |
+| Microsoft Graph | `GroupMember.ReadWrite.All` | Remove the user from cloud-only M365 Groups/Teams |
+| Microsoft Graph | `Group.Read.All` | Read group sync status and ownership (to skip AD-synced groups and sole-owner groups) |
+| Exchange Online | `Exchange.ManageAsApp` | Convert mailbox to shared, set auto-reply |
 
 > [!NOTE]
 > The sender mailbox account must also hold an Exchange Online admin role (e.g. **Exchange Administrator**) to send mail via `Send-MgUserMail`.
@@ -109,6 +119,13 @@ Edit `config.json` before first use:
         "SenderAddress": "notifications@domain.com.au",
         "Recipients":    ["it@domain.com.au"]
     },
+    "AutoReply": {
+        "Enabled": true
+    },
+    "Notifications": {
+        "TeamsWebhookEnabled": false,
+        "TeamsWebhookUrl":     ""
+    },
     "O365": {
         "TenantId":             "<Entra tenant GUID>",
         "Organization":         "<tenant>.onmicrosoft.com",
@@ -124,6 +141,9 @@ Edit `config.json` before first use:
 | `DisabledOU` | Target OU that offboarded accounts are moved to |
 | `Email.SenderAddress` | UPN of the mailbox used to send the summary email |
 | `Email.Recipients` | Array of addresses that receive the summary email |
+| `AutoReply.Enabled` | `true`/`false` — whether to set an out-of-office auto-reply on each offboarded user's mailbox, using [`OOO-Template.txt`](OOO-Template.txt) |
+| `Notifications.TeamsWebhookEnabled` | `true`/`false` — whether to send a Microsoft Teams webhook notification after each run |
+| `Notifications.TeamsWebhookUrl` | The Teams channel's [incoming webhook URL](https://learn.microsoft.com/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook) |
 | `O365.TenantId` | Entra ID tenant GUID |
 | `O365.Organization` | Primary `.onmicrosoft.com` domain |
 | `O365.AppId` | Client ID of the app registration |
@@ -164,6 +184,18 @@ Run interactively. You will be prompted for:
 1. The username of the offboarded user whose groups you want to copy
 2. The username of the target user who should receive those groups
 
+### Customizing the auto-reply message
+
+Edit [`OOO-Template.txt`](OOO-Template.txt) in the repo root — it's a plain-text file supporting these placeholders:
+
+| Placeholder | Replaced with |
+|---|---|
+| `{DisplayName}` | The offboarded user's AD display name |
+| `{ManagerName}` | Their former manager's display name (or `the relevant department` if no manager was set) |
+| `{ManagerEmail}` | Their former manager's email address |
+
+The same rendered message is used for both the internal and external auto-reply. If the template file is missing, the script logs a warning and skips the auto-reply for that run rather than failing.
+
 ---
 
 ## 📄 Logging
@@ -171,9 +203,11 @@ Run interactively. You will be prompted for:
 | File | Location | Content |
 |---|---|---|
 | `offboarding.log` | `Logs\` | Main run log — AD and M365 pipeline events |
+| `offboarding-manifest-<timestamp>.csv` / `.json` | `Logs\` | Structured per-run manifest (one row/object per user) for reporting or compliance evidence |
 | `o365-operations.log` | `Offboarded Users\<username>\` | Per-user Exchange/Graph operation detail |
 | `copy_permissions.log` | `Logs\` | Output from `UserCopyPermissions.ps1` |
 | `groups.txt` | `Offboarded Users\<username>\` | AD group memberships captured at offboarding time |
+| `m365-groups.txt` | `Offboarded Users\<username>\` | Cloud-only Microsoft 365 Group/Team memberships and their removal outcome, rewritten each run |
 
 ---
 
@@ -183,13 +217,17 @@ Run interactively. You will be prompted for:
 Offboarding/
 ├── Offboarding.ps1           # Main offboarding pipeline
 ├── UserCopyPermissions.ps1   # Interactive permissions-copy utility
-├── config.json               # Configuration (OUs, O365 app details)
+├── config.json               # Configuration (OUs, O365 app details, feature toggles)
+├── OOO-Template.txt           # Customizable auto-reply message template
 ├── README.md
 ├── Logs/                     # Created automatically at first run
 │   ├── offboarding.log
+│   ├── offboarding-manifest-<timestamp>.csv
+│   ├── offboarding-manifest-<timestamp>.json
 │   └── copy_permissions.log
 └── Offboarded Users/          # Created automatically at first run
     └── <username>/
         ├── groups.txt
+        ├── m365-groups.txt
         └── o365-operations.log
 ```
